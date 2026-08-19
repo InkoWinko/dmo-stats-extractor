@@ -1,0 +1,29 @@
+{
+  "name": "dmo-expositor",
+  "version": "1.0.0",
+  "description": "Sauerbraten demo expositor",
+  "main": "index.js",
+  "scripts": {
+    "start": "node build/src/main.js",
+    "build": "tsc -p tsconfig.json --declaration && tsc -p src/dmo-parser-main/tsconfig.json",
+    "stats": "node build/src/stats-extractor.js"
+  },
+  "type": "module",
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@types/minimist": "^1.2.2",
+    "@types/ndjson": "^2.0.1",
+    "@types/node": "^18.11.9",
+    "esbuild": "^0.15.12",
+    "pkg": "^5.8.0",
+    "tslib": "^2.4.1",
+    "typescript": "^4.8.4"
+  },
+  "dependencies": {
+    "mathjs": "^11.5.0",
+    "minimist": "^1.2.7",
+    "ndjson": "^2.0.0",
+    "node-interval-tree": "^2.0.1"
+  }
+}
