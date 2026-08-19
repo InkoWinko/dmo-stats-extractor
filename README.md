@@ -108,5 +108,5 @@ npm run stats demos stats.jsonl
 - Healthboosts picked up
 - Quad Damages picked up
 
-Usage (USG) is the percentage of all shots fired that used a specific weapon
+Usage (USG) is the percentage of all shots fired that used a specific weapon  
 Attacks (ATT) is the percentage of shots fired with that weapon that resulted in a hit (hits ÷ shots × 100)
