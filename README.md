@@ -109,4 +109,4 @@ npm run stats demos stats.jsonl
 - Quad Damages picked up
 
 Usage (USG) is the percentage of all shots fired that used a specific weapon  
-Attacks (ATT) is the percentage of shots fired with that weapon that resulted in a hit (hits ÷ shots × 100)
+Attacks (ATT) is the percentage of shots fired with that weapon that resulted in a hit (hits ÷ shots × 100) (my dumbass only realised a week after this is the same as accuracy - planning on removal)
