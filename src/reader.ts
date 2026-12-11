@@ -6,6 +6,7 @@ export class GameReader {
   private meta = new GameMeta();
   private spawned = new Set<number>();
   private isPause = false;
+  private discontinuities = new Set<number>();
 
   getStreamConsumer() {
     const it = this;
@@ -52,7 +53,7 @@ export class GameReader {
     switch(data.msg) {
       case 'N_WELCOME':
         for (const ev of (data.data || [])) {
-          this.parseEvent(ev);
+          this.parseEvent({...ev, timestamp: ev.timestamp ?? timestamp});
         }
         return;
       case 'N_MAPCHANGE': {
@@ -134,6 +135,9 @@ export class GameReader {
         }
         return
       }
+      case 'N_TELEPORT':
+        this.discontinuities.add(cn);
+        return;
       case 'N_POS': {
         if (this.isPause) {
           return;
@@ -141,7 +145,7 @@ export class GameReader {
         const { yaw, pitch, roll, pos, vel } = data;
         const ev = {
           type: 'POS' as const,
-          timestamp, yaw, pitch, roll, pos, vel
+          timestamp, yaw, pitch, roll, pos, vel, physicsState: data.physicsState, lifeParity: data.lifeParity, discontinuity: this.discontinuities.delete(cn)
         };
         this.addEvent(ev, cn);
         return;

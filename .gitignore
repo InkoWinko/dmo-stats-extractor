@@ -1,7 +1,9 @@
 node_modules/
-build/
-src/dmo-parser-main/build/
-dist/
-venv/
+*.log
+*.dmo
+*.ogz
 *.jsonl
-*.dmo.json
+/demos/*
+!/demos/.gitkeep
+.env
+.DS_Store

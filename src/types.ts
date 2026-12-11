@@ -33,6 +33,9 @@ export const modeName = [
 
 export type Position = {
   type: 'POS';
+  physicsState?: number;
+  lifeParity?: number;
+  discontinuity?: boolean;
   yaw: number;
   pitch: number;
   roll: number;

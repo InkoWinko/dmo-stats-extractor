@@ -1,6 +1,8 @@
 import { GameData, InterpolatedValue, Ping, Position, Vec3, GameEvent, GamePlayEvent, GameMeta, GameInfo } from "./types.js";
-import itree from 'node-interval-tree';
-const IntervalTree = itree.default;
+import { createRequire } from 'node:module';
+import type itree from 'node-interval-tree';
+const require = createRequire(import.meta.url);
+function newTree<T>(): Filter<T> { const mod = require('node-interval-tree'); return new (mod.default ?? mod)(); }
 
 export type Filter<T> = itree.default<T>;
 
@@ -39,7 +41,7 @@ export class GameState {
   }
 
   makeEventFilter<T>(cn: number, filter: (ev: GameEvent) => T, offseter?: (data: T) => Offsets, kind: 'game' | 'pos' = 'game') {
-    const tree: Filter<NonNullable<T>[]> = new IntervalTree();
+    const tree: Filter<NonNullable<T>[]> = newTree();
     let prevStart = 0;
     let prevEnd = 0;
     let prevEv: NonNullable<T>[] = [];
@@ -66,7 +68,7 @@ export class GameState {
   }
 
   filterAnd<T, U, V = T>(primary: Filter<T[]>, secondary: Filter<U[]>, merger?: (a: T[], b: U[]) => NonNullable<V>[]) {
-    const tree: Filter<NonNullable<V>[]> = new IntervalTree();
+    const tree: Filter<NonNullable<V>[]> = newTree();
     for (const dataPrimary of primary.inOrder()) {
       const dataSecondary = secondary.search(dataPrimary.low, dataPrimary.high).flat();
       if (dataSecondary && dataSecondary.length > 0) {
@@ -81,7 +83,7 @@ export class GameState {
   }
 
   filterAndNot<T, U>(primary: Filter<T[]>, secondary: Filter<U[]>) {
-    const tree: Filter<NonNullable<T>[]> = new IntervalTree();
+    const tree: Filter<NonNullable<T>[]> = newTree();
     for (const dataPrimary of primary.inOrder()) {
       const dataSecondary = secondary.search(dataPrimary.low, dataPrimary.high).flat();
       if (dataSecondary && dataSecondary.length === 0) {

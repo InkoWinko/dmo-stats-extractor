@@ -19,13 +19,15 @@ function checkMagic(iter: DataIter) {
 }
 
 function parsePackets(iter: DataIter, ver: number) {
+  const meta: Record<string, any> = {};
   while(iter.remaining() > 0) {
     const timestamp = getInt32(iter);
     const ch = getInt32(iter);
     const length = getInt32(iter);
     const msgIter = new DataIter(iter, length);
     while (msgIter.remaining() > 0) {
-      parseMessages(msgIter, { timestamp, ch, }, ver);
+      Object.assign(meta, {timestamp, ch});
+      parseMessages(msgIter, meta, ver);
     }
   }
 }
@@ -116,7 +118,8 @@ function parseMessage(iter: DataIter, meta: Record<string, any>, ver: number): {
     case 'N_MAPCHANGE': {
       const name = getString(iter);
       const mode = getVlqInt(iter);
-      const hasItems = !!getVlqInt(iter);
+      const hasItems = !getVlqInt(iter);
+      meta.mode = mode;
       return { msg, name, mode, hasItems};
     }
     case 'N_FORCEDEATH': {
@@ -340,12 +343,16 @@ function parseMessage(iter: DataIter, meta: Record<string, any>, ver: number): {
     case 'N_INITFLAGS': {
       const scores = [getVlqInt(iter), getVlqInt(iter)];
       const nFlags = getVlqInt(iter);
-      let rawData: number[] = [];
-      if (nFlags) {
-        const remaining = iter.remaining();
-        rawData = consumeNBytes(iter, remaining)
+      const flags = [];
+      for (let i = 0; i < nFlags; i++) {
+        const version = getVlqInt(iter), spawnindex = getVlqInt(iter), owner = getVlqInt(iter), invis = getVlqInt(iter);
+        const dropped = owner < 0 ? getVlqInt(iter) : 0;
+        const droppos = dropped ? [0,0,0].map(() => getVlqInt(iter)/DMF) : undefined;
+        const holdteam = [15,16,19].includes(meta.mode) ? getVlqInt(iter) : -1;
+        const holdtime = holdteam >= 0 ? getVlqInt(iter)*100 : 0;
+        flags.push({version, spawnindex, owner, invis, dropped, droppos, holdteam, holdtime});
       }
-      return {msg, scores, nFlags, rawData};
+      return {msg, scores, nFlags, flags};
     }
     case 'N_DROPFLAG': {
       const ocn = getVlqInt(iter);
@@ -394,8 +401,7 @@ function parseMessage(iter: DataIter, meta: Record<string, any>, ver: number): {
     default: {
       // unknown length message, if there are any additional messages,
       // they will be consumed till the known boundary
-      const remaining = iter.remaining();
-      return {msg, rawData: (remaining > 0 ? consumeNBytes(iter, remaining) : [])};
+      throw new Error(`Unsupported message ${msg} at ${meta.timestamp} channel ${meta.ch}`);
     }
   }
 }
@@ -452,6 +458,8 @@ function parsePos(iter: DataIter) {
     vel,
     falling,
     physstate: physstate.toString(2),
+    physicsState: physstate & 7,
+    lifeParity: (physstate >> 3) & 1,
   };
 }
 

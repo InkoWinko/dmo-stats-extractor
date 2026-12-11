@@ -1,9 +1,10 @@
-import ndjson from 'ndjson';
+import { Transform } from 'node:stream';
+function parseLines() { let pending = ''; return new Transform({ readableObjectMode: true, transform(chunk, _encoding, done) { try { pending += chunk.toString(); const lines = pending.split('\n'); pending = lines.pop() || ''; for (const line of lines) if (line.trim()) this.push(JSON.parse(line)); done(); } catch (e) { done(e as Error); } }, flush(done) { try { if (pending.trim()) this.push(JSON.parse(pending)); done(); } catch (e) { done(e as Error); } } }); }
 import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { findOgzForMap, readOgzItemEntities } from './map-entities.js';
-import { GameReader } from './lib.js';
+import { GameReader } from './reader.js';
 import { GunNames, Died, Spawn, Position } from './types.js';
 
 interface WeaponStats {
@@ -27,6 +28,7 @@ interface PlayerStats {
   deaths: number;
   kd: number;
   suicides: number;
+  teamkills: number;
   accuracy: number;
   totalDamage: number;
   totalNet: number;
@@ -44,13 +46,6 @@ interface PlayerStats {
   ri_usg: number;
   gl_usg: number;
   pi_usg: number;
-  fi_att: number;
-  sg_att: number;
-  cg_att: number;
-  rl_att: number;
-  ri_att: number;
-  gl_att: number;
-  pi_att: number;
   fi_dmg: number;
   sg_dmg: number;
   cg_dmg: number;
@@ -91,18 +86,24 @@ interface PlayerStats {
   averagePlayerSpeed: number;
   totalDistanceTravelled: number;
   totalTimeOnGround: number;
+  totalTimeInAir: number;
   totalJumpCount: number;
   averageLifetime: number;
   teleportUsage: number;
+  jumppadUsage: number;
   flagsScored: number;
   flagsReturned: number;
   flagsStolen: number;
+  flagsDropped: number;
   averageFlagHoldTime: number;
   totalItemsPickedUp: number;
+  totalHealthPickedUp: number;
   totalGreenArmoursPickedUp: number;
   totalYellowArmoursPickedUp: number;
   totalHealthBoostsPickedUp: number;
   totalQuadDamagesPickedUp: number;
+  quadDamageTotalTime: number;
+  quadDamageTotalDamage: number;
 }
 
 const weaponKeys = ['fi', 'sg', 'cg', 'rl', 'ri', 'gl', 'pi'] as const;
@@ -176,12 +177,19 @@ class EnhancedGameReader {
   private combat = new Map<number, CombatRuntime>();
   private teams = new Map<number, string>();
   private teamMode = false;
+  private teamkills = new Map<number, number>();
+  private jumps = new Map<number, number>();
+  private jumppads = new Map<number, number>();
+  private drops = new Map<number, number>();
+  private quadStarts = new Map<number, number>();
+  private quadTime = new Map<number, number>();
+  private quadDamage = new Map<number, number>();
+  private lastTimestamp = 0;
   private quadUntil = new Map<number, number>();
   private currentGun = new Map<number, number>();
   private lastProjectile = new Map<number, number>();
   private projectileShots = new Map<string, TrackedShot>();
-  private activeExplosions = new Map<string, TrackedShot>();
-  private lastShotByGun = new Map<string, TrackedShot>();
+  private attackContext = new Map<number, { timestamp: number, shot?: TrackedShot }>();
   private fatalDamage = new Map<number, { timestamp: number, acn: number, gun: number, enemy: boolean }>();
 
   getStreamConsumer() {
@@ -191,6 +199,8 @@ class EnhancedGameReader {
         it.parseEvent(data);
         it.reader['parseEvent'](data);
       }
+      for (const flag of it.activeFlagHolds.keys()) it.endFlagHoldByFlag(flag, it.lastTimestamp);
+      for (const cn of it.quadStarts.keys()) it.closeQuad(cn, it.lastTimestamp);
       it.finalizeCombat();
       it.reader['postProcess']();
     }
@@ -215,19 +225,11 @@ class EnhancedGameReader {
     if (!this.teamMode) return true;
     const ateam = this.teams.get(acn) || '';
     const tteam = this.teams.get(tcn) || '';
-    return !ateam || !tteam || ateam !== tteam;
+    return ateam !== tteam;
   }
 
   private shotKey(cn: number, gun: number, id: number): string {
     return `${cn}:${gun}:${id}`;
-  }
-
-  private gunKey(cn: number, gun: number): string {
-    return `${cn}:${gun}`;
-  }
-
-  private explosionKey(cn: number, gun: number, timestamp: number): string {
-    return `${cn}:${gun}:${timestamp}`;
   }
 
   private startFlagHold(cn: number, flag: number, timestamp: number) {
@@ -275,9 +277,26 @@ class EnhancedGameReader {
     pickups.set(name, (pickups.get(name) || 0) + 1);
   }
 
+  private closeQuad(cn: number, timestamp: number) {
+    const start = this.quadStarts.get(cn);
+    if (start !== undefined) {
+      const end = Math.min(timestamp, this.quadUntil.get(cn) ?? timestamp);
+      this.quadTime.set(cn, (this.quadTime.get(cn) || 0) + Math.max(0, end - start));
+    }
+    this.quadStarts.delete(cn);
+    this.quadUntil.delete(cn);
+  }
+
+  getExtraStats(cn: number) {
+    return { teamkills: this.teamkills.get(cn) || 0, jumppadUsage: this.jumppads.get(cn) || 0,
+      flagsDropped: this.drops.get(cn) || 0, quadDamageTotalTime: roundTo2Decimals((this.quadTime.get(cn) || 0) / 1000),
+      quadDamageTotalDamage: this.quadDamage.get(cn) || 0 };
+  }
+
   private parseEvent(data: any, inheritedTimestamp?: number) {
     const timestamp = data.timestamp ?? inheritedTimestamp ?? 0;
 
+    this.lastTimestamp = Math.max(this.lastTimestamp, timestamp);
     // N_WELCOME is a container. Its child messages do not carry their own
     // timestamps, so inherit the timestamp of the wrapper.
     if (data.msg === 'N_WELCOME') {
@@ -306,14 +325,14 @@ class EnhancedGameReader {
         if (data.cn !== undefined) {
           this.setGunState(data.cn, data.gunselect ?? data.gun);
           // fpsstate::respawn() resets quadmillis to zero before parsestate().
-          this.quadUntil.delete(data.cn);
+          this.closeQuad(data.cn, timestamp);
         }
         return;
       case 'N_SPAWNSTATE':
         if (data.cn !== undefined) {
           this.setGunState(data.cn, data.gunselect ?? data.gun);
           // client.cpp N_SPAWNSTATE calls s->respawn(), which clears Quad.
-          this.quadUntil.delete(data.cn);
+          this.closeQuad(data.cn, timestamp);
         }
         return;
       case 'N_RESUME': {
@@ -326,9 +345,11 @@ class EnhancedGameReader {
         for (const state of states as any[]) {
           this.setGunState(state.cn, state.gunselect ?? state.gun);
           if (typeof state.quadmillis === 'number' && state.quadmillis > 0) {
+            this.closeQuad(state.cn, timestamp);
+            this.quadStarts.set(state.cn, timestamp);
             this.quadUntil.set(state.cn, timestamp + state.quadmillis);
           } else if (state.cn !== undefined) {
-            this.quadUntil.delete(state.cn);
+            this.closeQuad(state.cn, timestamp);
           }
         }
         return;
@@ -372,22 +393,40 @@ class EnhancedGameReader {
 
         if (type === 18) {
           // itemstats: Quad adds 20 seconds and is capped at 30 seconds.
+          if ((this.quadUntil.get(cn) || 0) <= timestamp) {
+            this.closeQuad(cn, timestamp);
+            this.quadStarts.set(cn, timestamp);
+          }
           const oldUntil = this.quadUntil.get(cn) || timestamp;
           const remaining = Math.max(0, oldUntil - timestamp);
           this.quadUntil.set(cn, timestamp + Math.min(30000, remaining + 20000));
         }
         return;
       }
+      case 'N_CDIS':
+      case 'N_FORCEDEATH':
+        this.closeQuad(data.cn, timestamp);
+        return;
+      case 'N_SOUND':
+        if (data.s === 0 && typeof data.cn === 'number') this.jumps.set(data.cn, (this.jumps.get(data.cn) || 0) + 1);
+        return;
+      case 'N_JUMPPAD':
+        this.jumppads.set(data.cn, (this.jumppads.get(data.cn) || 0) + 1);
+        return;
       case 'N_TELEPORT':
         this.teleportUsage.set(data.cn, (this.teleportUsage.get(data.cn) || 0) + 1);
         return;
+      case 'N_INITFLAGS': {
+        for (const [flag, state] of (data.flags || []).entries()) if (state.owner >= 0) this.startFlagHold(state.owner, flag, timestamp);
+        return;
+      }
       case 'N_SCOREFLAG': {
         const cn = data.ocn;
         if (cn === undefined) return;
         if (!this.flagEvents.has(cn)) this.flagEvents.set(cn, { scored: 0, returned: 0, stolen: 0 });
         this.flagEvents.get(cn)!.scored++;
         // relayflag is the flag the player was carrying into the score.
-        if (typeof data.relayflag === 'number') this.endFlagHoldByFlag(data.relayflag, timestamp, cn);
+        if (typeof data.relayflag === 'number' && data.relayflag >= 0) this.endFlagHoldByFlag(data.relayflag, timestamp, cn);
         else this.endAllFlagHoldsForPlayer(cn, timestamp);
         return;
       }
@@ -408,6 +447,7 @@ class EnhancedGameReader {
       }
       case 'N_DROPFLAG': {
         const cn = data.ocn;
+        if (typeof cn === 'number' && cn >= 0) this.drops.set(cn, (this.drops.get(cn) || 0) + 1);
         if (typeof data.flag === 'number') this.endFlagHoldByFlag(data.flag, timestamp, typeof cn === 'number' ? cn : undefined);
         else if (typeof cn === 'number') this.endAllFlagHoldsForPlayer(cn, timestamp);
         return;
@@ -426,12 +466,12 @@ class EnhancedGameReader {
           cn, gun, key, id: data.id ?? -1, timestamp, enemyHit: false,
         };
         runtime.shots.push(shot);
+        this.attackContext.set(cn, {timestamp, shot: gun === 3 || gun === 5 ? undefined : shot});
         runtime.stats[key].att++;
         this.currentGun.set(cn, gun);
         if (gun === 3 || gun === 5) this.lastProjectile.set(cn, gun);
         const quad = (this.quadUntil.get(cn) || 0) > timestamp ? 4 : 1;
         runtime.potential[key] += weaponPotentialDamage[key] * quad;
-        this.lastShotByGun.set(this.gunKey(cn, gun), shot);
         if (gun === 3 || gun === 5) this.projectileShots.set(this.shotKey(cn, gun, shot.id), shot);
         return;
       }
@@ -440,7 +480,8 @@ class EnhancedGameReader {
         const gun = data.gun;
         if (cn === undefined || gun === undefined) return;
         const shot = this.projectileShots.get(this.shotKey(cn, gun, data.id));
-        if (shot) this.activeExplosions.set(this.explosionKey(cn, gun, timestamp), shot);
+        this.attackContext.set(cn, {timestamp, shot});
+
         return;
       }
       case 'N_DAMAGE': {
@@ -448,6 +489,8 @@ class EnhancedGameReader {
         const acn = data.acn;
         const damage = data.damage || 0;
         if (tcn === undefined || acn === undefined) return;
+
+        if (this.isEnemy(acn, tcn) && (this.quadUntil.get(acn) || 0) > timestamp) this.quadDamage.set(acn, (this.quadDamage.get(acn) || 0) + damage);
 
         // Reproduce the modified Sauer client.cpp adddmg() logic exactly.
         // The game begins with the actor's current gunselect and falls back to
@@ -483,28 +526,12 @@ class EnhancedGameReader {
         // Mark whether the originating attack connected with an enemy. For
         // rockets/grenades, N_EXPLODEFX gives the exact projectile ID; for
         // immediate weapons the shot and damage share the same demo timestamp.
-        let shot: TrackedShot | undefined;
-        if (gun === 3 || gun === 5) {
-          shot = this.activeExplosions.get(this.explosionKey(acn, gun, timestamp));
-        }
-        // If adddmg() attributed the damage to the actor's current hitscan gun
-        // but there is exactly one projectile exploding for that actor at this
-        // timestamp, use the projectile only for hit/miss ownership. Damage
-        // attribution above intentionally remains identical to Sauer.
-        if (!shot) {
-          const exploding = [...this.activeExplosions.entries()]
-            .filter(([k]) => k.startsWith(`${acn}:`) && k.endsWith(`:${timestamp}`))
-            .map(([, value]) => value);
-          if (exploding.length === 1) shot = exploding[0];
-        }
-        if (!shot) {
-          const candidate = this.lastShotByGun.get(this.gunKey(acn, gun));
-          if (candidate && candidate.timestamp === timestamp) shot = candidate;
-        }
+        const context = this.attackContext.get(acn);
+        const shot = context && context.timestamp === timestamp ? context.shot : undefined;
         if (enemy && shot) shot.enemyHit = true;
 
         if (data.health !== undefined && data.health <= 0) {
-          this.fatalDamage.set(tcn, { timestamp, acn, gun, enemy });
+          this.fatalDamage.set(tcn, { timestamp, acn, gun: shot?.gun ?? gun, enemy });
         }
         return;
       }
@@ -517,6 +544,8 @@ class EnhancedGameReader {
         if (typeof tcn === 'number') this.endAllFlagHoldsForPlayer(tcn, timestamp);
         const acn = data.acn;
         if (tcn === acn) this.suicides.set(tcn, (this.suicides.get(tcn) || 0) + 1);
+        if (typeof tcn === 'number') this.closeQuad(tcn, timestamp);
+        if (acn !== tcn && acn >= 0 && tcn >= 0 && this.teamMode && this.teams.get(acn) && this.teams.get(acn) === this.teams.get(tcn)) this.teamkills.set(acn, (this.teamkills.get(acn) || 0) + 1);
         const fatal = this.fatalDamage.get(tcn);
         if (fatal && fatal.timestamp === timestamp && fatal.acn === acn && fatal.enemy && fatal.gun >= 0 && fatal.gun < weaponKeys.length) {
           this.getCombat(acn).stats[weaponKeys[fatal.gun]].kills++;
@@ -531,15 +560,15 @@ class EnhancedGameReader {
       for (const shot of runtime.shots) {
         if (!shot.enemyHit) runtime.stats[shot.key].tms++;
       }
-      const totalShots = weaponKeys.reduce((sum, key) => sum + runtime.stats[key].att, 0);
+      const totalDealt = weaponKeys.reduce((sum, key) => sum + runtime.stats[key].dmg, 0);
       for (const key of weaponKeys) {
         const potential = runtime.potential[key];
         runtime.stats[key].acc = potential > 0
           ? Math.min(100, runtime.stats[key].dmg / potential * 100)
           : 0;
-        // USG = percentage of all weapon shots fired with this weapon.
-        runtime.stats[key].usg = totalShots > 0
-          ? runtime.stats[key].att / totalShots * 100
+        // scoreboard.cpp: share of damage dealt.
+        runtime.stats[key].usg = totalDealt > 0
+          ? runtime.stats[key].dmg / totalDealt * 100
           : 0;
         runtime.stats[key].net = runtime.stats[key].dmg - runtime.received[key];
       }
@@ -577,6 +606,8 @@ class EnhancedGameReader {
     return this.suicides.get(cn) || 0;
   }
 
+  getJumps(cn: number) { return this.jumps.get(cn) || 0; }
+
   getTeleportUsage(cn: number): number {
     return this.teleportUsage.get(cn) || 0;
   }
@@ -587,9 +618,10 @@ function calculateMovementStats(positions: Position[]): {
   totalDistance: number;
   totalTimeOnGround: number;
   jumpCount: number;
+  totalTimeInAir: number;
 } {
   if (positions.length < 2) {
-    return { averageSpeed: 0, totalDistance: 0, totalTimeOnGround: 0, jumpCount: 0 };
+    return { averageSpeed: 0, totalDistance: 0, totalTimeOnGround: 0, totalTimeInAir: 0, jumpCount: 0 };
   }
 
   let totalDistance = 0;
@@ -611,11 +643,13 @@ function calculateMovementStats(positions: Position[]): {
     const dy = curr.pos[1] - prev.pos[1];
     const dz = curr.pos[2] - prev.pos[2];
     const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    totalDistance += distance;
+
 
     // Calculate time difference
     const dt = (curr.timestamp - prev.timestamp) / 1000; // convert to seconds
+    if (dt <= 0 || dt > 0.5 || curr.lifeParity !== prev.lifeParity) continue;
     totalTime += dt;
+    if (!curr.discontinuity) totalDistance += distance;
 
     // Check for jump (significant upward velocity)
     if (curr.vel[2] > 50 && prev.vel[2] <= 50) {
@@ -624,7 +658,7 @@ function calculateMovementStats(positions: Position[]): {
 
     // Estimate ground time (when vertical velocity is low)
     // Use a relative threshold based on the minimum z position in the demo
-    if (Math.abs(curr.vel[2]) < 30) {
+    if (prev.physicsState !== undefined ? prev.physicsState >= 2 && prev.physicsState <= 6 : Math.abs(prev.vel[2]) < 30) {
       groundTime += dt;
     }
   }
@@ -635,6 +669,7 @@ function calculateMovementStats(positions: Position[]): {
     averageSpeed,
     totalDistance,
     totalTimeOnGround: groundTime,
+    totalTimeInAir: Math.max(0, totalTime - groundTime),
     jumpCount
   };
 }
@@ -643,23 +678,13 @@ function calculateLifetime(spawnEvents: Spawn[], deathEvents: Died[], maxTs: num
   if (spawnEvents.length === 0) return 0;
 
   const lifetimes: number[] = [];
-  let lastSpawnTime = spawnEvents[0].timestamp;
-
-  for (const death of deathEvents) {
-    if (death.timestamp > lastSpawnTime) {
-      lifetimes.push((death.timestamp - lastSpawnTime) / 1000);
-      // Find next spawn
-      const nextSpawn = spawnEvents.find(s => s.timestamp > death.timestamp);
-      if (nextSpawn) {
-        lastSpawnTime = nextSpawn.timestamp;
-      }
-    }
+  let aliveSince: number | undefined;
+  const events = [...spawnEvents, ...deathEvents].sort((a,b) => a.timestamp-b.timestamp);
+  for (const ev of events) {
+    if (ev.type === 'SPAWN') aliveSince = ev.timestamp;
+    else if (aliveSince !== undefined) { lifetimes.push(Math.max(0, ev.timestamp-aliveSince)/1000); aliveSince = undefined; }
   }
-
-  // Add final lifetime if still alive at end
-  if (lastSpawnTime < maxTs) {
-    lifetimes.push((maxTs - lastSpawnTime) / 1000);
-  }
+  if (aliveSince !== undefined && maxTs > aliveSince) lifetimes.push((maxTs-aliveSince)/1000);
 
   if (lifetimes.length === 0) return 0;
   return lifetimes.reduce((a, b) => a + b, 0) / lifetimes.length;
@@ -762,7 +787,7 @@ async function prepassDemo(filePath: string): Promise<DemoPrepass> {
           if (closeTo(delay, 70000)) inferredItems.set(entid, 18);      // I_QUAD
           else if (closeTo(delay, 60000)) inferredItems.set(entid, 15); // I_BOOST
           else if (closeTo(delay, 30000)) inferredItems.set(entid, 17); // I_YELLOWARMOUR
-          else if (closeTo(delay, 20000) && inferredItems.get(entid) === 16) inferredItems.set(entid, 16);
+          else if (closeTo(delay, 10000) || closeTo(delay, 15000)) { if (!inferredItems.has(entid)) inferredItems.set(entid, 14); }
           lastPickup.delete(entid);
         } else if (!sawPickup.has(entid)) {
           // Powerful items are delayed at match start. Normal ammo/health are
@@ -792,13 +817,13 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
   const mapNameHint = prepass.mapName ?? await readMapNameFromJson(filePath);
   // Timing inference works from the demo alone. If the actual .ogz is present,
   // its entity table is authoritative and overwrites inferred values.
-  const mapItems = new Map(prepass.inferredItems);
+  let mapItems = new Map(prepass.inferredItems);
   if (mapNameHint) {
     const ogzPath = findOgzForMap(mapNameHint, filePath);
     if (ogzPath) {
       try {
         const exactItems = readOgzItemEntities(ogzPath);
-        for (const [entid, type] of exactItems) mapItems.set(entid, type);
+        mapItems = exactItems;
         console.error(`  Map entities: ${ogzPath} (${exactItems.size} item entities)`);
       } catch (error) {
         console.error(`  Warning: failed to read map entities from ${ogzPath}: ${error instanceof Error ? error.message : error}`);
@@ -813,14 +838,14 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
   const reader = new EnhancedGameReader(mapItems);
   await pipeline(
     fs.createReadStream(filePath),
-    ndjson.parse(),
+    parseLines(),
     reader.getStreamConsumer(),
   );
 
   const gameState = reader.getGameState(filePath);
   const gameData = gameState.state;
   const meta = gameState.meta;
-  const demoName = filePath.split('/').pop() || filePath;
+  const demoName = (filePath.split('/').pop() || filePath).replace(/\.dmo\.jsonl?$/, '.dmo');
 
   console.error(`  Map: ${meta.map}, Mode: ${meta.mode}, Players in data: ${gameData.size}`);
 
@@ -925,6 +950,7 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
       winLoss = cnData.frags >= maxFrags ? 'win' : 'loss';
     }
 
+    const extra = reader.getExtraStats(cn);
     const stats: PlayerStats = {
       demoName,
       gameMode: meta.mode,
@@ -935,6 +961,7 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
       deaths,
       kd: roundTo2Decimals(deaths > 0 ? cnData.frags / deaths : cnData.frags),
       suicides,
+      teamkills: extra.teamkills,
       accuracy: roundTo2Decimals(accuracy),
       totalDamage,
       totalNet,
@@ -952,13 +979,6 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
       ri_usg: roundTo2Decimals(weaponStats.ri.usg),
       gl_usg: roundTo2Decimals(weaponStats.gl.usg),
       pi_usg: roundTo2Decimals(weaponStats.pi.usg),
-      fi_att: roundTo2Decimals(weaponStats.fi.att > 0 ? weaponStats.fi.hit / weaponStats.fi.att * 100 : 0),
-      sg_att: roundTo2Decimals(weaponStats.sg.att > 0 ? weaponStats.sg.hit / weaponStats.sg.att * 100 : 0),
-      cg_att: roundTo2Decimals(weaponStats.cg.att > 0 ? weaponStats.cg.hit / weaponStats.cg.att * 100 : 0),
-      rl_att: roundTo2Decimals(weaponStats.rl.att > 0 ? weaponStats.rl.hit / weaponStats.rl.att * 100 : 0),
-      ri_att: roundTo2Decimals(weaponStats.ri.att > 0 ? weaponStats.ri.hit / weaponStats.ri.att * 100 : 0),
-      gl_att: roundTo2Decimals(weaponStats.gl.att > 0 ? weaponStats.gl.hit / weaponStats.gl.att * 100 : 0),
-      pi_att: roundTo2Decimals(weaponStats.pi.att > 0 ? weaponStats.pi.hit / weaponStats.pi.att * 100 : 0),
       fi_dmg: weaponStats.fi.dmg,
       sg_dmg: weaponStats.sg.dmg,
       cg_dmg: weaponStats.cg.dmg,
@@ -999,18 +1019,24 @@ async function processDemo(filePath: string): Promise<PlayerStats[]> {
       averagePlayerSpeed: roundTo2Decimals(movementStats.averageSpeed),
       totalDistanceTravelled: roundTo2Decimals(movementStats.totalDistance),
       totalTimeOnGround: roundTo2Decimals(movementStats.totalTimeOnGround),
-      totalJumpCount: movementStats.jumpCount,
+      totalTimeInAir: roundTo2Decimals(movementStats.totalTimeInAir),
+      totalJumpCount: reader.getJumps(cn),
       averageLifetime: roundTo2Decimals(avgLifetime),
       teleportUsage: reader.getTeleportUsage(cn),
+      jumppadUsage: extra.jumppadUsage,
       flagsScored: flagEvents.scored,
       flagsReturned: flagEvents.returned,
       flagsStolen: flagEvents.stolen,
+      flagsDropped: extra.flagsDropped,
       averageFlagHoldTime: roundTo2Decimals(reader.getAverageFlagHoldTime(cn)),
       totalItemsPickedUp,
+      totalHealthPickedUp: itemPickups.get('HEALTH') || 0,
       totalGreenArmoursPickedUp,
       totalYellowArmoursPickedUp,
       totalHealthBoostsPickedUp,
       totalQuadDamagesPickedUp,
+      quadDamageTotalTime: extra.quadDamageTotalTime,
+      quadDamageTotalDamage: extra.quadDamageTotalDamage,
     };
 
     results.push(stats);
@@ -1026,7 +1052,7 @@ async function processFolder(folderPath: string, outputPath: string) {
   }
 
   const files = fs.readdirSync(folderPath);
-  const jsonFiles = files.filter(f => f.endsWith('.json'));
+  const jsonFiles = files.filter(f => f.endsWith('.json') || f.endsWith('.jsonl'));
   const dmoFiles = files.filter(f => f.endsWith('.dmo'));
 
   console.error(`Found ${jsonFiles.length} JSON files and ${dmoFiles.length} .dmo files in ${folderPath}`);
@@ -1041,7 +1067,7 @@ async function processFolder(folderPath: string, outputPath: string) {
   if (dmoFiles.length > 0) {
     console.error(`Converting .dmo files to JSON using TypeScript parser...`);
     
-    const { exec } = await import('node:child_process');
+    const { spawn } = await import('node:child_process');
     
     for (const file of dmoFiles) {
       const dmoPath = `${folderPath}/${file}`;
@@ -1051,19 +1077,17 @@ async function processFolder(folderPath: string, outputPath: string) {
       
       try {
         await new Promise<void>((resolve, reject) => {
-          exec(`node src/dmo-parser-main/build/src/main.js "${dmoPath}" > "${jsonPath}"`, { cwd: process.cwd() }, (error) => {
-            if (error) {
-              console.error(`    Error converting ${file}: ${error.message}`);
-              reject(error);
-            } else {
-              console.error(`    Successfully converted ${file}`);
-              resolve();
-            }
-          });
+          const output = fs.openSync(jsonPath, 'w');
+          const child = spawn(process.execPath, [new URL('../../src/dmo-parser-main/build/src/main.js', import.meta.url), dmoPath].map(x => x instanceof URL ? decodeURIComponent(x.pathname) : x), {stdio: ['ignore', output, 'inherit']});
+          fs.closeSync(output);
+          child.once('error', reject);
+          child.once('close', code => code === 0 ? resolve() : reject(new Error(`Parser exited ${code}`)));
         });
         convertedFiles.push(jsonPath);
       } catch (e) {
+        fs.rmSync(jsonPath, {force: true});
         console.error(`  Failed to convert ${file}, skipping...`);
+        process.exitCode = 1;
       }
     }
   }
@@ -1088,6 +1112,7 @@ async function processFolder(folderPath: string, outputPath: string) {
       }
     } catch (e) {
       console.error(`Error processing ${fileName}:`, e);
+      process.exitCode = 1;
     }
 
     // Clean up temporary JSON files
