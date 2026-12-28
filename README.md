@@ -21,7 +21,7 @@ npm run stats demos stats.jsonl
 - `stats.jsonl` is the output file.
 - One JSON object is written per participating player per demo.
 
-## Stats extracted (85 fields)
+## Stats extracted (87 fields)
 
 - Demo name
 - Game mode
@@ -100,6 +100,8 @@ npm run stats demos stats.jsonl
 - Flags stolen
 - Flags dropped
 - Average flag hold time
+- Enemy kills while carrying a flag (`flagCarryKills`)
+- Enemy damage dealt while carrying a flag (`flagCarryDamage`)
 - Total items picked up
 - Total health picked up
 - Green armours picked up
@@ -112,6 +114,8 @@ npm run stats demos stats.jsonl
 Usage (USG) is the percentage of total enemy damage dealt with a specific weapon (scoreboard.cpp).  
 
 Health counts normal health pickups, not HP restored. Item identification requires map entities or reliable demo inference; unknown items are not counted by type. Ground/air time uses N_POS physics states, sampled between packets; intervals over 0.5 seconds and life-parity changes are excluded. Teleport discontinuities are excluded from distance. Jumps count recorded N_SOUND/S_JUMP events. Quad time is seconds and Quad damage is enemy damage received by the target while the attacker has Quad active at the damage event (not projectile launch).
+
+Flag carry stats use possession at the kill or damage event in demo packet order. Both fields are zero for players with no qualifying events.
 
 ## Source-guided rebuild
 
