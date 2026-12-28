@@ -66,6 +66,8 @@ class EnhancedGameReader {
     // Active flag possessions keyed by flag id, plus accumulated hold time per player.
     activeFlagHolds = new Map();
     flagHoldStats = new Map();
+    flagCarryKills = new Map();
+    flagCarryDamage = new Map();
     suicides = new Map();
     teleportUsage = new Map();
     combat = new Map();
@@ -125,6 +127,13 @@ class EnhancedGameReader {
     shotKey(cn, gun, id) {
         return `${cn}:${gun}:${id}`;
     }
+    isCarryingFlag(cn) {
+        for (const hold of this.activeFlagHolds.values()) {
+            if (hold.cn === cn)
+                return true;
+        }
+        return false;
+    }
     startFlagHold(cn, flag, timestamp) {
         const existing = this.activeFlagHolds.get(flag);
         if (existing) {
@@ -183,7 +192,9 @@ class EnhancedGameReader {
     getExtraStats(cn) {
         return { teamkills: this.teamkills.get(cn) || 0, jumppadUsage: this.jumppads.get(cn) || 0,
             flagsDropped: this.drops.get(cn) || 0, quadDamageTotalTime: roundTo2Decimals((this.quadTime.get(cn) || 0) / 1000),
-            quadDamageTotalDamage: this.quadDamage.get(cn) || 0 };
+            quadDamageTotalDamage: this.quadDamage.get(cn) || 0,
+            flagCarryKills: this.flagCarryKills.get(cn) || 0,
+            flagCarryDamage: this.flagCarryDamage.get(cn) || 0 };
     }
     parseEvent(data, inheritedTimestamp) {
         const timestamp = data.timestamp ?? inheritedTimestamp ?? 0;
@@ -299,6 +310,7 @@ class EnhancedGameReader {
             }
             case 'N_CDIS':
             case 'N_FORCEDEATH':
+                this.endAllFlagHoldsForPlayer(data.cn, timestamp);
                 this.closeQuad(data.cn, timestamp);
                 return;
             case 'N_SOUND':
@@ -403,7 +415,11 @@ class EnhancedGameReader {
                 const damage = data.damage || 0;
                 if (tcn === undefined || acn === undefined)
                     return;
-                if (this.isEnemy(acn, tcn) && (this.quadUntil.get(acn) || 0) > timestamp)
+                const enemy = this.isEnemy(acn, tcn);
+                if (enemy && acn >= 0 && tcn >= 0 && this.isCarryingFlag(acn)) {
+                    this.flagCarryDamage.set(acn, (this.flagCarryDamage.get(acn) || 0) + damage);
+                }
+                if (enemy && (this.quadUntil.get(acn) || 0) > timestamp)
                     this.quadDamage.set(acn, (this.quadDamage.get(acn) || 0) + damage);
                 // Reproduce the modified Sauer client.cpp adddmg() logic exactly.
                 // The game begins with the actor's current gunselect and falls back to
@@ -433,7 +449,6 @@ class EnhancedGameReader {
                 if (gun === undefined || gun < 0 || gun >= weaponKeys.length)
                     return;
                 const key = weaponKeys[gun];
-                const enemy = this.isEnemy(acn, tcn);
                 if (enemy) {
                     const attacker = this.getCombat(acn);
                     const victim = this.getCombat(tcn);
@@ -462,6 +477,9 @@ class EnhancedGameReader {
                 if (typeof tcn === 'number')
                     this.endAllFlagHoldsForPlayer(tcn, timestamp);
                 const acn = data.acn;
+                if (acn >= 0 && tcn >= 0 && this.isEnemy(acn, tcn) && this.isCarryingFlag(acn)) {
+                    this.flagCarryKills.set(acn, (this.flagCarryKills.get(acn) || 0) + 1);
+                }
                 if (tcn === acn)
                     this.suicides.set(tcn, (this.suicides.get(tcn) || 0) + 1);
                 if (typeof tcn === 'number')
@@ -930,6 +948,8 @@ async function processDemo(filePath) {
             flagsStolen: flagEvents.stolen,
             flagsDropped: extra.flagsDropped,
             averageFlagHoldTime: roundTo2Decimals(reader.getAverageFlagHoldTime(cn)),
+            flagCarryKills: extra.flagCarryKills,
+            flagCarryDamage: extra.flagCarryDamage,
             totalItemsPickedUp,
             totalHealthPickedUp: itemPickups.get('HEALTH') || 0,
             totalGreenArmoursPickedUp,
